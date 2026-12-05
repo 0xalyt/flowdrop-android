@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="flow_base">#FF0A0A0A</color>
+    <color name="flow_card">#FF161616</color>
+    <color name="flow_accent">#FFE53E3E</color>
+</resources>

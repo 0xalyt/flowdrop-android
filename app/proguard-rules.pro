@@ -1,0 +1,2 @@
+-keep class com.flowdrop.** { *; }
+-keepattributes SourceFile,LineNumberTable

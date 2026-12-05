@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FlowDrop</string>
+    <string name="shelf_empty">Drop anything here</string>
+    <string name="notification_channel_name">Shelf service</string>
+    <string name="notification_title">FlowDrop shelf is active</string>
+    <string name="notification_text">Tap to open settings</string>
+</resources>
