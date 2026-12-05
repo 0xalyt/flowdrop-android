@@ -21,18 +21,18 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Set up Gradle
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9
 
-      - name: Generate Gradle wrapper if missing
+      - name: Bootstrap Gradle wrapper (gradle-wrapper.jar is generated, not committed)
         run: |
-          if [ ! -f gradlew ]; then gradle wrapper --gradle-version 8.9; fi
+          gradle wrapper --gradle-version 8.9 --no-daemon
           chmod +x gradlew
 
       - name: Build debug APK
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -41,7 +41,7 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
-      - name: Publish rolling release
+      - name: Publish rolling nightly release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:

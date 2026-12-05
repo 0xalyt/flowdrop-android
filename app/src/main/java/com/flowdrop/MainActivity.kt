@@ -1,7 +1,9 @@
 package com.flowdrop
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -11,8 +13,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import com.flowdrop.ui.OnboardingScreen
 import com.flowdrop.ui.FlowDropTheme
+import com.flowdrop.ui.OnboardingScreen
 
 /** Onboarding and settings. Explains permissions and starts or stops the shelf service. */
 class MainActivity : ComponentActivity() {
@@ -24,7 +26,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             FlowDropTheme {
-                var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(this)) }
+                var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(this@MainActivity)) }
                 OnboardingScreen(
                     overlayGranted = overlayGranted,
                     onRequestOverlay = {
@@ -35,14 +37,16 @@ class MainActivity : ComponentActivity() {
                             )
                         )
                     },
-                    onRefreshPermission = { overlayGranted = Settings.canDrawOverlays(this) },
-                    onStartShelf = {
-                        if (Build.VERSION.SDK_INT >= 33) {
-                            notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                        FloatingShelfService.start(this)
+                    onRefreshPermission = {
+                        overlayGranted = Settings.canDrawOverlays(this@MainActivity)
                     },
-                    onStopShelf = { FloatingShelfService.stop(this) }
+                    onStartShelf = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                        FloatingShelfService.start(this@MainActivity)
+                    },
+                    onStopShelf = { FloatingShelfService.stop(this@MainActivity) }
                 )
             }
         }
