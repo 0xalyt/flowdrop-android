@@ -1,67 +1,66 @@
 package com.flowdrop
 
 import android.content.Context
+import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.DragEvent
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.TextView
 
-/**
- * A 16dp strip along the right screen edge. A leftward swipe or a drag entering it summons the shelf.
- * The window only covers that strip, so touches elsewhere pass straight through to apps below.
- */
+/** Small visible handle; never installs an invisible full-height edge gesture target. */
 class EdgeSwipeTrigger(
     private val context: Context,
     private val windowManager: WindowManager,
     private val onSummon: () -> Unit
 ) {
-    private var strip: View? = null
-    private var downX = 0f
+    private var handle: View? = null
 
     fun show() {
-        if (strip != null) return
+        if (handle != null) return
         val density = context.resources.displayMetrics.density
-        val view = View(context).apply {
-            setOnTouchListener { _, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> downX = event.rawX
-                    MotionEvent.ACTION_UP -> {
-                        if (downX - event.rawX > SWIPE_DISTANCE_DP * density) onSummon()
-                    }
-                }
-                true
+        val view = TextView(context).apply {
+            text = "F"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            contentDescription = "Open FlowDrop floating shelf"
+            isClickable = true
+            isFocusable = true
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(229, 62, 62))
+                cornerRadius = 18f * density
+                setStroke((1f * density).toInt().coerceAtLeast(1), Color.WHITE)
             }
-            setOnDragListener { v, event ->
+            setOnClickListener { onSummon() }
+            setOnDragListener { target, event ->
                 when (event.action) {
                     DragEvent.ACTION_DRAG_STARTED -> event.clipDescription != null
-                    DragEvent.ACTION_DRAG_ENTERED -> {
-                        onSummon()
-                        true
-                    }
-                    DragEvent.ACTION_DROP -> DragAndDropController.handleDragEvent(v, event)
+                    DragEvent.ACTION_DRAG_ENTERED -> { onSummon(); true }
+                    DragEvent.ACTION_DROP -> DragAndDropController.handleDragEvent(target, event)
                     else -> true
                 }
             }
         }
         val params = WindowManager.LayoutParams(
-            (EDGE_WIDTH_DP * density).toInt(),
-            WindowManager.LayoutParams.MATCH_PARENT,
+            (52f * density).toInt(),
+            (64f * density).toInt(),
             overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.END or Gravity.TOP }
+        ).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
         windowManager.addView(view, params)
-        strip = view
+        handle = view
     }
 
     fun hide() {
-        strip?.let { runCatching { windowManager.removeView(it) } }
-        strip = null
+        handle?.let { runCatching { windowManager.removeView(it) } }
+        handle = null
     }
 
     @Suppress("DEPRECATION")
@@ -71,9 +70,4 @@ class EdgeSwipeTrigger(
         } else {
             WindowManager.LayoutParams.TYPE_PHONE
         }
-
-    private companion object {
-        const val EDGE_WIDTH_DP = 16f
-        const val SWIPE_DISTANCE_DP = 48f
-    }
 }
