@@ -31,7 +31,7 @@ object DragAndDropController {
     fun addText(text: String) {
         val accepted = DropRules.acceptText(text) ?: return
         val kind = if (DropRules.isUrl(accepted)) ShelfItemKind.LINK else ShelfItemKind.TEXT
-        ShelfRepository.add(
+        publishShelfItem(
             ShelfItem(
                 id = ShelfRepository.newId(),
                 kind = kind,
@@ -59,10 +59,13 @@ object DragAndDropController {
             Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
             else -> emptyList()
         }
+        // Text imports are small and should update the Compose-observed shelf on the UI thread.
+        text?.let(::addText)
         val appContext = context.applicationContext
-        ioScope.launch(Dispatchers.IO) {
-            text?.let(::addText)
-            uris.distinct().take(MAX_IMPORT_ITEMS).forEach { importUri(appContext, it) }
+        if (uris.isNotEmpty()) {
+            ioScope.launch(Dispatchers.IO) {
+                uris.distinct().take(MAX_IMPORT_ITEMS).forEach { importUri(appContext, it) }
+            }
         }
     }
 
@@ -115,7 +118,7 @@ object DragAndDropController {
         val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
         val copied = copyToShelf(context, uri) ?: return
         val label = copied.name.substringAfter('_', copied.name)
-        ShelfRepository.add(
+        publishShelfItem(
             ShelfItem(
                 id = ShelfRepository.newId(),
                 kind = if (DropRules.isImage(mime)) ShelfItemKind.IMAGE else ShelfItemKind.FILE,
@@ -124,6 +127,14 @@ object DragAndDropController {
                 mimeType = mime
             )
         )
+    }
+
+    private fun publishShelfItem(item: ShelfItem) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            ShelfRepository.add(item)
+        } else {
+            mainHandler.post { ShelfRepository.add(item) }
+        }
     }
 
     private fun hasUriItem(clip: ClipData): Boolean {
