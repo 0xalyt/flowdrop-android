@@ -6,13 +6,19 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.DragEvent
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.TextView
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.app.NotificationCompat
@@ -26,13 +32,19 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.flowdrop.ui.ShelfOverlay
+import kotlin.math.abs
 
 /**
- * Foreground service hosting the floating shelf.
+ * Foreground service hosting three entry points into the shelf:
  *
- * Touch passthrough: the shelf is a ComposeView inside a window that is sized to the shelf card only
- * (about 240dp wide, 75% of screen height) and added only while the shelf is open. Every overlay window
- * uses FLAG_NOT_FOCUSABLE and FLAG_NOT_TOUCH_MODAL, so touches outside the card reach the apps below.
+ * 1. A compact dock pill on the right edge. It is draggable vertically. When any drag starts, it
+ *    expands into a Drop basket. A tap opens the shelf.
+ * 2. The fallback edge strip, a leftward swipe or a drag entering it, and shake. These stay so the
+ *    shelf is reachable even if the pill's drag events are swallowed by the phone's OEM.
+ * 3. The shelf window itself, shown only while open.
+ *
+ * Touch passthrough: every window uses FLAG_NOT_FOCUSABLE and FLAG_NOT_TOUCH_MODAL, and each window is
+ * sized to its own content only, so touches outside those rectangles reach the apps below.
  */
 class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewModelStoreOwner {
 
@@ -43,6 +55,10 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
 
     private lateinit var windowManager: WindowManager
     private var shelfRoot: FrameLayout? = null
+    private var dockRoot: FrameLayout? = null
+    private var dockParams: WindowManager.LayoutParams? = null
+    private var dockLabel: TextView? = null
+    private var dockY = -1
     private var edgeTrigger: EdgeSwipeTrigger? = null
     private var shakeDetector: ShakeDetector? = null
 
@@ -60,6 +76,7 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
         startForegroundCompat()
         edgeTrigger = EdgeSwipeTrigger(this, windowManager) { showShelf() }.also { it.show() }
         shakeDetector = ShakeDetector(this) { toggleShelf() }.also { it.start() }
+        showDock()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -76,11 +93,131 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
         shakeDetector = null
         edgeTrigger?.hide()
         edgeTrigger = null
+        removeDockWindow()
         mainHandler.removeCallbacks(removeShelfRunnable)
         removeShelfWindow()
         ShelfRepository.setOpen(false)
         store.clear()
         super.onDestroy()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun screenHeight(): Int = resources.displayMetrics.heightPixels
+
+    /** Compact pill on the right edge. Expands on drag start, opens the shelf on tap. */
+    private fun showDock() {
+        if (dockRoot != null) return
+        if (dockY < 0) {
+            dockY = DockGeometry.initialY(screenHeight(), dp(DockGeometry.HEIGHT_DP), dp(DockGeometry.EDGE_MARGIN_DP))
+        }
+
+        val label = TextView(this).apply {
+            text = "Drop here"
+            setTextColor(0xFFFFFFFF.toInt())
+            textSize = 11f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var downRawY = 0f
+        var downY = 0
+        var moved = false
+
+        val root = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(0xE60A0A0A.toInt())
+                setStroke(dp(1), 0xFFE53E3E.toInt())
+            }
+            contentDescription = "FlowDrop dock"
+            addView(label, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            setOnDragListener { view, event -> handleDockDrag(view, event) }
+            setOnTouchListener { _, event ->
+                val params = dockParams ?: return@setOnTouchListener false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawY = event.rawY
+                        downY = params.y
+                        moved = false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = event.rawY - downRawY
+                        if (abs(dy) > touchSlop) moved = true
+                        if (moved) {
+                            params.y = DockGeometry.clampY(
+                                downY + dy.toInt(),
+                                screenHeight(),
+                                dp(DockGeometry.HEIGHT_DP),
+                                dp(DockGeometry.EDGE_MARGIN_DP)
+                            )
+                            dockY = params.y
+                            runCatching { windowManager.updateViewLayout(this, params) }
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> if (!moved) showShelf()
+                }
+                true
+            }
+        }
+
+        val params = WindowManager.LayoutParams(
+            dp(DockGeometry.COLLAPSED_WIDTH_DP),
+            dp(DockGeometry.HEIGHT_DP),
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.END or Gravity.TOP
+            y = dockY
+        }
+        windowManager.addView(root, params)
+        dockRoot = root
+        dockParams = params
+        dockLabel = label
+    }
+
+    private fun handleDockDrag(view: View, event: DragEvent): Boolean {
+        return when (event.action) {
+            DragEvent.ACTION_DRAG_STARTED -> {
+                if (event.clipDescription == null) {
+                    false
+                } else {
+                    setDockExpanded(true)
+                    true
+                }
+            }
+            DragEvent.ACTION_DRAG_ENTERED, DragEvent.ACTION_DRAG_LOCATION -> true
+            DragEvent.ACTION_DROP -> {
+                val handled = DragAndDropController.handleDragEvent(view, event)
+                if (handled) showShelf()
+                handled
+            }
+            DragEvent.ACTION_DRAG_ENDED -> {
+                setDockExpanded(false)
+                true
+            }
+            else -> true
+        }
+    }
+
+    private fun setDockExpanded(expanded: Boolean) {
+        val params = dockParams ?: return
+        val root = dockRoot ?: return
+        params.width = dp(if (expanded) DockGeometry.EXPANDED_WIDTH_DP else DockGeometry.COLLAPSED_WIDTH_DP)
+        dockLabel?.visibility = if (expanded) View.VISIBLE else View.GONE
+        runCatching { windowManager.updateViewLayout(root, params) }
+    }
+
+    private fun removeDockWindow() {
+        val root = dockRoot ?: return
+        dockRoot = null
+        dockParams = null
+        dockLabel = null
+        runCatching { windowManager.removeView(root) }
     }
 
     private fun showShelf() {
