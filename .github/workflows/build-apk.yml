@@ -67,7 +67,7 @@ jobs:
       - name: Emulator install, launch, and share-flow tests (API 35)
         id: instrumented
         continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@ed009f5318f15b1cf93a191b856c4f1748a2d4c1
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 35
           target: google_apis
