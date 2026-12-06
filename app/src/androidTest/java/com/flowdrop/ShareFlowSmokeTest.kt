@@ -114,14 +114,11 @@ class ShareFlowSmokeTest {
     }
 
     private fun launchIncomingIntent(intent: Intent) {
-        // Start through Android from the foreground singleTop activity. This delivers
-        // ACTION_SEND / ACTION_SEND_MULTIPLE via onNewIntent without creating a second
-        // task that leaves the Compose ActivityScenario paused during rule cleanup.
-        val explicitIntent = Intent(intent)
-            .setClass(composeRule.activity, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        // Invoke the same callback Android uses when a singleTop activity receives a new
+        // share intent. Starting another Activity from a Compose test rule leaves the
+        // tracked ActivityScenario PAUSED, so its teardown can time out before DESTROYED.
         InstrumentationRegistry.getInstrumentation().runOnMainSync {
-            composeRule.activity.startActivity(explicitIntent)
+            composeRule.activity.onNewIntent(Intent(intent))
         }
     }
 
