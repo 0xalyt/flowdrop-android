@@ -164,9 +164,7 @@ object DragAndDropController {
     private fun copyToShelf(context: Context, uri: Uri): File? = synchronized(importFileLock) {
         val dir = File(context.cacheDir, "shelf")
         if ((!dir.isDirectory && !dir.mkdirs()) || !dir.isDirectory) return@synchronized null
-        val remaining = ShelfCache.MAX_TOTAL_BYTES - ShelfCache.cachedBytes(dir)
-        if (remaining <= 0L) return@synchronized null
-        val allowedForFile = minOf(MAX_FILE_BYTES, remaining)
+        val currentBytes = ShelfCache.cachedBytes(dir)
         val name = DropRules.sanitizeFileName(displayName(context, uri))
             ?: "drop_${System.currentTimeMillis()}.bin"
         val target = File(dir, "${ShelfRepository.newId()}_$name")
@@ -180,7 +178,9 @@ object DragAndDropController {
                         val read = src.read(buffer)
                         if (read < 0) break
                         total += read.toLong()
-                        if (total > allowedForFile) throw IOException("Import exceeds the file or shelf size limit")
+                        if (total > MAX_FILE_BYTES || !ShelfCache.canFit(currentBytes, total)) {
+                            throw IOException("Import exceeds the file or shelf size limit")
+                        }
                         dst.write(buffer, 0, read)
                     }
                 }
