@@ -12,7 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -58,6 +58,24 @@ jobs:
           set -o pipefail
           ./gradlew --no-daemon --console=plain :app:lintDebug --stacktrace 2>&1 | tee flowdrop-lint.log
 
+      - name: Enable KVM for the Android emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Emulator install, launch, and share-flow tests (API 35)
+        id: instrumented
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@ed009f5318f15b1cf93a191b856c4f1748a2d4c1
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          script: ./gradlew --no-daemon --console=plain :app:connectedDebugAndroidTest --stacktrace
+
       - name: Capture concise diagnostics
         if: always()
         shell: bash
@@ -65,17 +83,19 @@ jobs:
           TESTS_OUTCOME: ${{ steps.tests.outcome }}
           APK_OUTCOME: ${{ steps.apk.outcome }}
           LINT_OUTCOME: ${{ steps.lint.outcome }}
+          INSTRUMENTED_OUTCOME: ${{ steps.instrumented.outcome }}
         run: |
           {
             echo 'FlowDrop CI summary'
             echo "Unit tests: ${TESTS_OUTCOME:-not run}"
             echo "Debug APK: ${APK_OUTCOME:-not run}"
             echo "Lint: ${LINT_OUTCOME:-not run}"
+            echo "API 35 emulator tests: ${INSTRUMENTED_OUTCOME:-not run}"
             echo
             for f in flowdrop-tests.log flowdrop-assemble.log flowdrop-lint.log; do
               echo "--- $f ---"
               if [ -f "$f" ]; then
-                grep -E '(^e: |^w: |FAILURE:|What went wrong:|Execution failed for task|Caused by:|\* What went wrong:|BUILD FAILED|FAILED$|error:)' "$f" | tail -n 30 || tail -n 20 "$f"
+                grep -E '(^e: |^w: |FAILURE:|What went wrong:|Execution failed for task|Caused by:|BUILD FAILED|FAILED$|error:)' "$f" | tail -n 30 || tail -n 20 "$f"
               else
                 echo 'Log not created.'
               fi
@@ -96,8 +116,11 @@ jobs:
               echo "::error title=FlowDrop $name failure::$detail"
             fi
           done
+          if [ "$INSTRUMENTED_OUTCOME" = failure ]; then
+            echo '::error title=FlowDrop emulator tests failure::API 35 emulator instrumentation failed; inspect connected test reports in the uploaded artifact.'
+          fi
 
-      - name: Upload debug APK and diagnostics
+      - name: Upload debug APK and reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -106,18 +129,21 @@ jobs:
             app/build/outputs/apk/debug/*.apk
             app/build/reports/**
             app/build/test-results/**
+            app/build/outputs/androidTest-results/**
             flowdrop-*.log
             flowdrop-diagnostics.txt
           if-no-files-found: warn
 
-      - name: Fail the workflow when tests or APK build fail
+      - name: Fail the workflow when verification fails
         if: always()
         shell: bash
         env:
           TESTS_OUTCOME: ${{ steps.tests.outcome }}
           APK_OUTCOME: ${{ steps.apk.outcome }}
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
+          INSTRUMENTED_OUTCOME: ${{ steps.instrumented.outcome }}
         run: |
-          if [ "$TESTS_OUTCOME" != success ] || [ "$APK_OUTCOME" != success ]; then
-            echo 'Unit tests and APK build must both pass.'
+          if [ "$TESTS_OUTCOME" != success ] || [ "$APK_OUTCOME" != success ] || [ "$LINT_OUTCOME" != success ] || [ "$INSTRUMENTED_OUTCOME" != success ]; then
+            echo 'Unit tests, debug APK build, lint, and API 35 emulator tests must all pass.'
             exit 1
           fi
