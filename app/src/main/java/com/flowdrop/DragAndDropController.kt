@@ -1,12 +1,17 @@
 package com.flowdrop
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.Context
+import android.content.ContextWrapper
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.DragEvent
 import android.view.View
 import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,17 +19,23 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 
 /**
- * Inbound: handles DragEvent.ACTION_DROP and parses ClipData (text, links, images, content URIs)
- * into ShelfItems. Content URIs are requested with View.requestDragAndDropPermissions and copied
- * to the app cache on a background thread, then the grant is released.
+ * Inbound: handles DragEvent.ACTION_DROP and parses ClipData into shelf items.
  *
- * Outbound: starts a drag from a shelf item with View.startDragAndDrop and DRAG_FLAG_GLOBAL.
+ * A cross-app drag hands over content URIs that stay unreadable until the receiving window takes
+ * Activity.requestDragAndDropPermissions(); that grant is bound to an Activity token, so a drop that
+ * lands on the service-hosted floating shelf can keep text and links but cannot read images or
+ * files. Those arrive through Share, the photo picker, or a drop on the in-app screen, and the shelf
+ * says so instead of failing silently.
+ *
+ * Outbound: starts a global drag from a shelf item with View.startDragAndDrop and DRAG_FLAG_GLOBAL.
  */
 object DragAndDropController {
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     /** Use as an OnDragListener. Returns true to accept the drag or drop. */
     fun handleDragEvent(view: View, event: DragEvent): Boolean {
@@ -37,32 +48,52 @@ object DragAndDropController {
 
     private fun handleDrop(view: View, event: DragEvent): Boolean {
         val clip = event.clipData ?: return false
-        // Must be requested while the drag is still in progress, and the grant must outlive the copy.
-        val permission = view.requestDragAndDropPermissions(event)
+        val permissions = findActivity(view.context)?.requestDragAndDropPermissions(event)
+        val canReadUris = permissions != null
         val appContext = view.context.applicationContext
         ioScope.launch {
             try {
-                ingest(appContext, clip)
+                ingest(appContext, clip, canReadUris)
+                if (!canReadUris && hasUriItem(clip)) {
+                    mainHandler.post {
+                        Toast.makeText(
+                            appContext,
+                            "Image and file drags need FlowDrop open in split screen, or use Share",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             } finally {
-                permission?.release()
+                releaseQuietly(permissions)
             }
         }
         return true
     }
 
-    private fun ingest(context: Context, clip: ClipData) {
+    private fun releaseQuietly(permissions: android.view.DragAndDropPermissions?) {
+        runCatching { permissions?.release() }
+    }
+
+    private fun hasUriItem(clip: ClipData): Boolean {
+        for (i in 0 until clip.itemCount) {
+            if (clip.getItemAt(i).uri != null) return true
+        }
+        return false
+    }
+
+    private fun ingest(context: Context, clip: ClipData, canReadUris: Boolean) {
         for (i in 0 until clip.itemCount) {
             val item = clip.getItemAt(i)
-            val uri = item.uri
+            val uri: Uri? = item.uri
             if (uri != null) {
-                val mime = context.contentResolver.getType(uri)
+                if (!canReadUris) continue
+                val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
                 val copied = copyToShelf(context, uri) ?: continue
-                val label = copied.name.substringAfter('_')
-                val kind = if (mime?.startsWith("image/") == true) ShelfItemKind.IMAGE else ShelfItemKind.FILE
+                val label = copied.name.substringAfter('_', copied.name)
                 ShelfRepository.add(
                     ShelfItem(
                         id = ShelfRepository.newId(),
-                        kind = kind,
+                        kind = if (DropRules.isImage(mime)) ShelfItemKind.IMAGE else ShelfItemKind.FILE,
                         label = label,
                         uri = Uri.fromFile(copied),
                         mimeType = mime
@@ -70,48 +101,73 @@ object DragAndDropController {
                 )
                 continue
             }
-            val text = item.coerceToText(context)?.toString()?.trim()
-            if (text.isNullOrEmpty()) continue
-            if (isUrl(text)) {
-                ShelfRepository.add(ShelfItem(ShelfRepository.newId(), ShelfItemKind.LINK, text, text = text))
-            } else {
-                ShelfRepository.add(
-                    ShelfItem(ShelfRepository.newId(), ShelfItemKind.TEXT, text.take(80), text = text)
+            val text = DropRules.acceptText(item.coerceToText(context)?.toString()) ?: continue
+            val kind = if (DropRules.isUrl(text)) ShelfItemKind.LINK else ShelfItemKind.TEXT
+            ShelfRepository.add(
+                ShelfItem(
+                    id = ShelfRepository.newId(),
+                    kind = kind,
+                    label = DropRules.labelFor(text),
+                    text = text
                 )
-            }
+            )
         }
     }
 
-    /** Copies a content URI into app cache so it survives after the source app revokes its grant. */
+    /** Copies a content URI into app cache so the item survives the source app revoking its grant. */
     private fun copyToShelf(context: Context, uri: Uri): File? {
+        val dir = File(context.cacheDir, "shelf").apply { mkdirs() }
+        val name = DropRules.sanitizeFileName(displayName(context, uri))
+            ?: "drop_${System.currentTimeMillis()}.bin"
+        val target = File(dir, "${ShelfRepository.newId()}_$name")
         return try {
-            val dir = File(context.cacheDir, "shelf").apply { mkdirs() }
-            val target = File(dir, "${ShelfRepository.newId()}_${displayName(context, uri)}")
             val input = context.contentResolver.openInputStream(uri) ?: return null
             input.use { src ->
-                FileOutputStream(target).use { dst -> src.copyTo(dst, BUFFER_BYTES) }
+                FileOutputStream(target).use { dst ->
+                    val buffer = ByteArray(BUFFER_BYTES)
+                    var total = 0L
+                    while (true) {
+                        val read = src.read(buffer)
+                        if (read < 0) break
+                        total += read.toLong()
+                        if (total > MAX_BYTES) throw IOException("Drop exceeds the size limit")
+                        dst.write(buffer, 0, read)
+                    }
+                }
             }
             target
         } catch (e: Exception) {
+            runCatching { target.delete() }
             null
         }
     }
 
-    private fun displayName(context: Context, uri: Uri): String {
+    private fun displayName(context: Context, uri: Uri): String? {
         val queried = runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            }
+            context.contentResolver
+                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
         }.getOrNull()
-        val raw = queried ?: uri.lastPathSegment?.substringAfterLast('/')
-        val safe = raw?.replace(Regex("[^A-Za-z0-9._-]"), "_")?.takeIf { it.isNotBlank() }
-        if (safe != null) return safe
-        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(context.contentResolver.getType(uri))
-        return "file_${System.currentTimeMillis()}.${ext ?: "bin"}"
+        if (!queried.isNullOrBlank()) return queried
+        val base = uri.lastPathSegment ?: return null
+        if (base.contains('.')) return base
+        val ext = runCatching {
+            MimeTypeMap.getSingleton().getExtensionFromMimeType(context.contentResolver.getType(uri))
+        }.getOrNull()
+        return if (ext != null) "$base.$ext" else base
     }
 
-    private fun isUrl(text: String): Boolean =
-        !text.contains(' ') && (text.startsWith("http://") || text.startsWith("https://"))
+    /** The nearest Activity in the context chain, or null for a service-hosted overlay window. */
+    private fun findActivity(context: Context): Activity? {
+        var current: Context? = context
+        var guard = 0
+        while (current != null && guard < 20) {
+            if (current is Activity) return current
+            current = (current as? ContextWrapper)?.baseContext
+            guard++
+        }
+        return null
+    }
 
     /** Starts a global drag so the item can be dropped into any other app. */
     fun startOutboundDrag(view: View, item: ShelfItem, authority: String): Boolean {
@@ -135,4 +191,5 @@ object DragAndDropController {
     }
 
     private const val BUFFER_BYTES = 16 * 1024
+    private const val MAX_BYTES = 32L * 1024 * 1024
 }

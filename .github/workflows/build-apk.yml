@@ -3,6 +3,7 @@ name: Build FlowDrop APK
 on:
   push:
     branches: [ main ]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -32,8 +33,12 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Unit tests and debug APK
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug --stacktrace
+
+      - name: Lint (report kept, never blocks the APK)
+        continue-on-error: true
+        run: ./gradlew --no-daemon :app:lintDebug --stacktrace
 
       - name: Upload Debug APK
         if: success()
@@ -41,6 +46,17 @@ jobs:
         with:
           name: flowdrop-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowdrop-reports
+          path: |
+            app/build/reports/**
+            app/build/test-results/**
+          if-no-files-found: ignore
 
       - name: Create Nightly Release
         if: success() && github.ref == 'refs/heads/main'
