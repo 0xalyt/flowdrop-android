@@ -12,7 +12,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -57,7 +56,7 @@ class ShareFlowSmokeTest {
             putExtra(Intent.EXTRA_TEXT, sharedText)
         }
 
-        composeRule.activity.runOnUiThread { composeRule.activity.onNewIntent(intent) }
+        launchIncomingIntent(intent)
         awaitShelf("ACTION_SEND text should be imported") {
             ShelfRepository.items.value.any { it.text == sharedText && it.kind == ShelfItemKind.TEXT }
         }
@@ -75,7 +74,7 @@ class ShareFlowSmokeTest {
             putParcelableArrayListExtra(Intent.EXTRA_STREAM, arrayListOf(first.second, second.second))
         }
 
-        composeRule.activity.runOnUiThread { composeRule.activity.onNewIntent(intent) }
+        launchIncomingIntent(intent)
         awaitShelf("SEND_MULTIPLE text and both files should be imported") {
             ShelfRepository.items.value.any { it.text == marker } &&
                 ShelfRepository.items.value.count { it.kind == ShelfItemKind.FILE } == 2
@@ -112,6 +111,15 @@ class ShareFlowSmokeTest {
             Intent(Intent.ACTION_VIEW).putExtra(Intent.EXTRA_TEXT, "must not be imported")
         )
         assertEquals(before, ShelfRepository.items.value)
+    }
+
+    private fun launchIncomingIntent(intent: Intent) {
+        // MainActivity is singleTop, so this exercises the public Android intent route
+        // and lets the framework deliver the share through onNewIntent.
+        val explicitIntent = Intent(intent)
+            .setClass(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(explicitIntent)
     }
 
     private fun createSource(name: String, contents: String): Pair<File, Uri> {
