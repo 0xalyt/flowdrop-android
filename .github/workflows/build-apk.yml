@@ -76,6 +76,18 @@ jobs:
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
           script: ./gradlew --no-daemon --console=plain :app:connectedDebugAndroidTest --stacktrace
 
+      - name: Android 10 split-screen text and URI drag tests (API 29)
+        id: android10
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 29
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          script: ./gradlew --no-daemon --console=plain :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.flowdrop.CrossAppDragInteropTest --stacktrace
+
       - name: Capture concise diagnostics
         if: always()
         shell: bash
@@ -84,6 +96,7 @@ jobs:
           APK_OUTCOME: ${{ steps.apk.outcome }}
           LINT_OUTCOME: ${{ steps.lint.outcome }}
           INSTRUMENTED_OUTCOME: ${{ steps.instrumented.outcome }}
+          ANDROID10_OUTCOME: ${{ steps.android10.outcome }}
         run: |
           {
             echo 'FlowDrop CI summary'
@@ -91,6 +104,7 @@ jobs:
             echo "Debug APK: ${APK_OUTCOME:-not run}"
             echo "Lint: ${LINT_OUTCOME:-not run}"
             echo "API 35 emulator tests: ${INSTRUMENTED_OUTCOME:-not run}"
+            echo "Android 10/API 29 split-screen drag tests: ${ANDROID10_OUTCOME:-not run}"
             echo
             for f in flowdrop-tests.log flowdrop-assemble.log flowdrop-lint.log; do
               echo "--- $f ---"
@@ -117,7 +131,10 @@ jobs:
             fi
           done
           if [ "$INSTRUMENTED_OUTCOME" = failure ]; then
-            echo '::error title=FlowDrop emulator tests failure::API 35 emulator instrumentation failed; inspect connected test reports in the uploaded artifact.'
+            echo '::error title=FlowDrop API 35 emulator tests failure::Inspect connected test reports in the uploaded artifact.'
+          fi
+          if [ "$ANDROID10_OUTCOME" = failure ]; then
+            echo '::error title=FlowDrop Android 10 split-screen tests failure::Inspect instrumentation output and the uploaded test reports.'
           fi
 
       - name: Upload debug APK and reports
@@ -142,8 +159,9 @@ jobs:
           APK_OUTCOME: ${{ steps.apk.outcome }}
           LINT_OUTCOME: ${{ steps.lint.outcome }}
           INSTRUMENTED_OUTCOME: ${{ steps.instrumented.outcome }}
+          ANDROID10_OUTCOME: ${{ steps.android10.outcome }}
         run: |
-          if [ "$TESTS_OUTCOME" != success ] || [ "$APK_OUTCOME" != success ] || [ "$LINT_OUTCOME" != success ] || [ "$INSTRUMENTED_OUTCOME" != success ]; then
-            echo 'Unit tests, debug APK build, lint, and API 35 emulator tests must all pass.'
+          if [ "$TESTS_OUTCOME" != success ] || [ "$APK_OUTCOME" != success ] || [ "$LINT_OUTCOME" != success ] || [ "$INSTRUMENTED_OUTCOME" != success ] || [ "$ANDROID10_OUTCOME" != success ]; then
+            echo 'Unit tests, debug APK build, lint, API 35 emulator tests, and Android 10 split-screen drag tests must all pass.'
             exit 1
           fi
