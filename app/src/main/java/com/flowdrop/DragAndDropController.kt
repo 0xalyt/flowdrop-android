@@ -27,6 +27,7 @@ object DragAndDropController {
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val importFileLock = Any()
 
     fun addText(text: String) {
         val accepted = DropRules.acceptText(text) ?: return
@@ -43,30 +44,20 @@ object DragAndDropController {
 
     /** Imports files selected with ACTION_OPEN_DOCUMENT; each copy is bounded and private to the app. */
     fun importUris(context: Context, uris: List<Uri>) {
-        val appContext = context.applicationContext
-        ioScope.launch(Dispatchers.IO) {
-            uris.distinct().take(MAX_IMPORT_ITEMS).forEach { importUri(appContext, it) }
-        }
+        importUrisInBackground(context.applicationContext, uris)
     }
 
     /** Handles standard Android Sharesheet SEND and SEND_MULTIPLE payloads. */
     @Suppress("DEPRECATION")
     fun importSharedIntent(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
-        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.let(::addText)
         val uris = when (intent.action) {
             Intent.ACTION_SEND -> listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
             Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
             else -> emptyList()
         }
-        // Text imports are small and should update the Compose-observed shelf on the UI thread.
-        text?.let(::addText)
-        val appContext = context.applicationContext
-        if (uris.isNotEmpty()) {
-            ioScope.launch(Dispatchers.IO) {
-                uris.distinct().take(MAX_IMPORT_ITEMS).forEach { importUri(appContext, it) }
-            }
-        }
+        importUrisInBackground(context.applicationContext, uris)
     }
 
     /** Use as an OnDragListener. The grant is held until URI data has been copied into app storage. */
@@ -85,15 +76,14 @@ object DragAndDropController {
         val appContext = view.context.applicationContext
         ioScope.launch(Dispatchers.IO) {
             try {
-                ingest(appContext, clip, canReadUris)
-                if (!canReadUris && hasUriItem(clip)) {
-                    mainHandler.post {
-                        Toast.makeText(
-                            appContext,
-                            "For image or file drops, keep FlowDrop open in split screen or use Share",
-                            Toast.LENGTH_LONG
-                        ).show()
+                val failed = ingest(appContext, clip, canReadUris)
+                if (failed > 0) {
+                    val message = if (!canReadUris && hasUriItem(clip)) {
+                        "For image or file drops, keep FlowDrop open in split screen or use Share"
+                    } else {
+                        importFailureMessage(failed)
                     }
+                    postToast(appContext, message)
                 }
             } finally {
                 runCatching { permissions?.release() }
@@ -102,21 +92,48 @@ object DragAndDropController {
         return true
     }
 
-    private fun ingest(context: Context, clip: ClipData, canReadUris: Boolean) {
-        for (i in 0 until minOf(clip.itemCount, MAX_IMPORT_ITEMS)) {
+    private fun ingest(context: Context, clip: ClipData, canReadUris: Boolean): Int {
+        var failures = 0
+        val count = minOf(clip.itemCount, MAX_IMPORT_ITEMS)
+        for (i in 0 until count) {
             val item = clip.getItemAt(i)
             val uri = item.uri
             if (uri != null) {
-                if (canReadUris) importUri(context, uri)
+                if (!canReadUris || !importUri(context, uri)) failures++
                 continue
             }
             item.coerceToText(context)?.toString()?.let(::addText)
         }
+        failures += (clip.itemCount - count).coerceAtLeast(0)
+        return failures
     }
 
-    private fun importUri(context: Context, uri: Uri) {
+    private fun importUrisInBackground(context: Context, uris: List<Uri>) {
+        val uniqueUris = uris.distinct()
+        if (uniqueUris.isEmpty()) return
+        ioScope.launch(Dispatchers.IO) {
+            val selected = uniqueUris.take(MAX_IMPORT_ITEMS)
+            var failed = 0
+            selected.forEach { if (!importUri(context, it)) failed++ }
+            failed += (uniqueUris.size - selected.size).coerceAtLeast(0)
+            if (failed > 0) postToast(context, importFailureMessage(failed))
+        }
+    }
+
+    private fun importFailureMessage(failed: Int): String =
+        if (failed > 1) {
+            "Some items couldn't be added. Select up to $MAX_IMPORT_ITEMS files; each is 32 MB max and the temporary shelf stores up to 64 MB."
+        } else {
+            "That item couldn't be added. Check file access and the 32 MB per-file / 64 MB temporary shelf limits."
+        }
+
+    private fun postToast(context: Context, message: String) {
+        mainHandler.post { Toast.makeText(context, message, Toast.LENGTH_LONG).show() }
+    }
+
+    private fun importUri(context: Context, uri: Uri): Boolean {
         val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
-        val copied = copyToShelf(context, uri) ?: return
+        val copied = copyToShelf(context, uri) ?: return false
         val label = copied.name.substringAfter('_', copied.name)
         publishShelfItem(
             ShelfItem(
@@ -127,6 +144,7 @@ object DragAndDropController {
                 mimeType = mime
             )
         )
+        return true
     }
 
     private fun publishShelfItem(item: ShelfItem) {
@@ -142,13 +160,18 @@ object DragAndDropController {
         return false
     }
 
-    private fun copyToShelf(context: Context, uri: Uri): File? {
-        val dir = File(context.cacheDir, "shelf").apply { mkdirs() }
+    /** Serializes copy operations so parallel imports cannot exceed the aggregate cache budget. */
+    private fun copyToShelf(context: Context, uri: Uri): File? = synchronized(importFileLock) {
+        val dir = File(context.cacheDir, "shelf")
+        if ((!dir.isDirectory && !dir.mkdirs()) || !dir.isDirectory) return@synchronized null
+        val remaining = ShelfCache.MAX_TOTAL_BYTES - ShelfCache.cachedBytes(dir)
+        if (remaining <= 0L) return@synchronized null
+        val allowedForFile = minOf(MAX_FILE_BYTES, remaining)
         val name = DropRules.sanitizeFileName(displayName(context, uri))
             ?: "drop_${System.currentTimeMillis()}.bin"
         val target = File(dir, "${ShelfRepository.newId()}_$name")
-        return try {
-            val input = context.contentResolver.openInputStream(uri) ?: return null
+        try {
+            val input = context.contentResolver.openInputStream(uri) ?: return@synchronized null
             input.use { src ->
                 FileOutputStream(target).use { dst ->
                     val buffer = ByteArray(BUFFER_BYTES)
@@ -157,7 +180,7 @@ object DragAndDropController {
                         val read = src.read(buffer)
                         if (read < 0) break
                         total += read.toLong()
-                        if (total > MAX_BYTES) throw IOException("Import exceeds the size limit")
+                        if (total > allowedForFile) throw IOException("Import exceeds the file or shelf size limit")
                         dst.write(buffer, 0, read)
                     }
                 }
@@ -214,6 +237,6 @@ object DragAndDropController {
     }
 
     private const val BUFFER_BYTES = 16 * 1024
-    private const val MAX_BYTES = 32L * 1024 * 1024
+    private const val MAX_FILE_BYTES = 32L * 1024L * 1024L
     private const val MAX_IMPORT_ITEMS = 12
 }
