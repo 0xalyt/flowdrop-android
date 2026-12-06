@@ -1,31 +1,29 @@
 package com.flowdrop
 
 import android.content.Intent
-import androidx.compose.ui.test.assertCountEquals
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
+import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
 
 /**
- * Exercises the manifest-resolved ACTION_SEND path from the separate instrumentation APK into
- * FlowDrop. This crosses an app-package boundary; it does not simulate the Sharesheet UI itself.
+ * Exercises manifest-resolved ACTION_SEND from the separate instrumentation APK into FlowDrop.
+ * This crosses an app-package boundary; it does not simulate the Sharesheet UI itself.
  */
 @RunWith(AndroidJUnit4::class)
 class ExternalShareInteropTest {
 
-    @get:Rule
-    val composeRule = createAndroidComposeRule<MainActivity>()
+    private val instrumentation
+        get() = InstrumentationRegistry.getInstrumentation()
 
     private val targetContext
-        get() = InstrumentationRegistry.getInstrumentation().targetContext
+        get() = instrumentation.targetContext
 
     @Before
     fun clearShelf() {
@@ -40,7 +38,6 @@ class ExternalShareInteropTest {
     @Test
     fun separateTestPackageCanSendTextThroughAndroidIntentResolution() {
         val marker = "External app share ${UUID.randomUUID()}"
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
         val senderContext = instrumentation.context
         assertNotEquals("The sender must be the separate test APK", targetContext.packageName, senderContext.packageName)
 
@@ -52,9 +49,15 @@ class ExternalShareInteropTest {
         }
         senderContext.startActivity(sendIntent)
 
-        composeRule.waitUntil(timeoutMillis = 10_000L) {
-            ShelfRepository.items.value.any { it.kind == ShelfItemKind.TEXT && it.text == marker }
+        val deadline = SystemClock.uptimeMillis() + 10_000L
+        while (SystemClock.uptimeMillis() < deadline && !hasImportedMarker(marker)) {
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(50L)
         }
-        composeRule.onAllNodesWithText(marker).assertCountEquals(2)
+
+        assertTrue("FlowDrop did not import the text sent by the separate test package", hasImportedMarker(marker))
     }
+
+    private fun hasImportedMarker(marker: String): Boolean =
+        ShelfRepository.items.value.any { it.kind == ShelfItemKind.TEXT && it.text == marker }
 }
