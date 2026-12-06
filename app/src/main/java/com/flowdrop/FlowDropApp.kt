@@ -8,6 +8,8 @@ import android.os.Build
 class FlowDropApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Shelf entries are session-only. Files left by a killed process are private cache orphans.
+        ShelfCache.clearStaleCache(cacheDir)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
