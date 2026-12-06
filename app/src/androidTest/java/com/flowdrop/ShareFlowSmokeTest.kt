@@ -2,8 +2,10 @@ package com.flowdrop
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.core.content.FileProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -52,7 +54,7 @@ launchIncomingIntent(intent)
 awaitShelf("ACTION_SEND text should be imported") {
 ShelfRepository.items.value.any { it.text == sharedText && it.kind == ShelfItemKind.TEXT }
 }
-composeRule.onNodeWithText(sharedText).assertIsDisplayed()
+composeRule.onAllNodesWithText(sharedText).assertCountEquals(2)
 }
 @Test
 fun sendMultipleCopiesFilesAndCleanupPreservesOriginals() {
