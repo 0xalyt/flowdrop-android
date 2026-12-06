@@ -114,12 +114,15 @@ class ShareFlowSmokeTest {
     }
 
     private fun launchIncomingIntent(intent: Intent) {
-        // MainActivity is singleTop, so this exercises the public Android intent route
-        // and lets the framework deliver the share through onNewIntent.
+        // Start through Android from the foreground singleTop activity. This delivers
+        // ACTION_SEND / ACTION_SEND_MULTIPLE via onNewIntent without creating a second
+        // task that leaves the Compose ActivityScenario paused during rule cleanup.
         val explicitIntent = Intent(intent)
-            .setClass(context, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(explicitIntent)
+            .setClass(composeRule.activity, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            composeRule.activity.startActivity(explicitIntent)
+        }
     }
 
     private fun createSource(name: String, contents: String): Pair<File, Uri> {
