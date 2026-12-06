@@ -21,19 +21,14 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.setViewTreeSavedStateRegistryOwner
 import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
-import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.flowdrop.ui.ShelfOverlay
 
-/**
- * Foreground service hosting the floating shelf.
- *
- * Touch passthrough: the shelf is a ComposeView inside a window that is sized to the shelf card only
- * (about 240dp wide, 75% of screen height) and added only while the shelf is open. Every overlay window
- * uses FLAG_NOT_FOCUSABLE and FLAG_NOT_TOUCH_MODAL, so touches outside the card reach the apps below.
- */
+/** User-started overlay shelf with a visible handle and a persistent stop action. */
 class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewModelStoreOwner {
 
     private val savedStateController = SavedStateRegistryController.create(this)
@@ -44,7 +39,6 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
     private lateinit var windowManager: WindowManager
     private var shelfRoot: FrameLayout? = null
     private var edgeTrigger: EdgeSwipeTrigger? = null
-    private var shakeDetector: ShakeDetector? = null
 
     override val savedStateRegistry: SavedStateRegistry
         get() = savedStateController.savedStateRegistry
@@ -59,7 +53,6 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         startForegroundCompat()
         edgeTrigger = EdgeSwipeTrigger(this, windowManager) { showShelf() }.also { it.show() }
-        shakeDetector = ShakeDetector(this) { toggleShelf() }.also { it.start() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -67,13 +60,15 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
         when (intent?.action) {
             ACTION_SHOW -> showShelf()
             ACTION_HIDE -> hideShelf()
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        shakeDetector?.stop()
-        shakeDetector = null
         edgeTrigger?.hide()
         edgeTrigger = null
         mainHandler.removeCallbacks(removeShelfRunnable)
@@ -92,21 +87,14 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
         val compose = ComposeView(this).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
             setContent {
-                ShelfOverlay(
-                    onRequestClose = { hideShelf() },
-                    authority = "$packageName.fileprovider"
-                )
+                ShelfOverlay(onRequestClose = { hideShelf() }, authority = "$packageName.fileprovider")
             }
         }
         val root = FrameLayout(this).apply {
             setViewTreeLifecycleOwner(this@FloatingShelfService)
             setViewTreeSavedStateRegistryOwner(this@FloatingShelfService)
             setViewTreeViewModelStoreOwner(this@FloatingShelfService)
-            addView(
-                compose,
-                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            )
-            // Plain View listener so drops from other apps reach DragAndDropController.
+            addView(compose, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             setOnDragListener { view, event -> DragAndDropController.handleDragEvent(view, event) }
         }
         val params = WindowManager.LayoutParams(
@@ -122,15 +110,10 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
         shelfRoot = root
     }
 
-    /** Starts the close animation, then removes the window once the exit has finished. */
     private fun hideShelf() {
         ShelfRepository.setOpen(false)
         mainHandler.removeCallbacks(removeShelfRunnable)
         mainHandler.postDelayed(removeShelfRunnable, EXIT_ANIMATION_MS)
-    }
-
-    private fun toggleShelf() {
-        if (ShelfRepository.isOpen.value) hideShelf() else showShelf()
     }
 
     private fun removeShelfWindow() {
@@ -141,9 +124,11 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
 
     private fun startForegroundCompat() {
         val openApp = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopService = PendingIntent.getService(
+            this, 1, Intent(this, FloatingShelfService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notification: Notification = NotificationCompat.Builder(this, FlowDropApp.CHANNEL_ID)
@@ -151,6 +136,7 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
             .setContentText(getString(R.string.notification_text))
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setContentIntent(openApp)
+            .addAction(android.R.drawable.ic_media_pause, "Stop shelf", stopService)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .build()
@@ -172,6 +158,7 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
     companion object {
         const val ACTION_SHOW = "com.flowdrop.action.SHOW"
         const val ACTION_HIDE = "com.flowdrop.action.HIDE"
+        private const val ACTION_STOP = "com.flowdrop.action.STOP"
         private const val NOTIFICATION_ID = 1001
         private const val SHELF_WIDTH_DP = 240f
         private const val SHELF_HEIGHT_FRACTION = 0.75f
@@ -179,15 +166,12 @@ class FloatingShelfService : LifecycleService(), SavedStateRegistryOwner, ViewMo
 
         fun start(context: Context) {
             val intent = Intent(context, FloatingShelfService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+            else context.startService(intent)
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, FloatingShelfService::class.java))
+            context.startService(Intent(context, FloatingShelfService::class.java).setAction(ACTION_STOP))
         }
     }
 }
